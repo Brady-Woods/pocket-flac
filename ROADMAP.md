@@ -970,7 +970,10 @@ until a version is actually tagged, and set `date_release` to the same day.
 Fixed before anything in Enhancements, regardless of how interesting the
 enhancement is.
 
-## Resume still folds track 128+ — the RS_PACK fix was only half applied. FOUND 2026-10-17
+## FIXED in v1.8.2 -- Resume still folds track 128+ — the RS_PACK fix was only half applied. FOUND 2026-10-17
+
+`RS_PACK` writes bit 25 now and `tools/host/resume_check.py` covers all 256
+tracks. Kept for the reasoning.
 
 Found while costing a bigger playlist limit, not from a report. **Live in
 v1.8.0.**

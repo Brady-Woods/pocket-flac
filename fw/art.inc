@@ -98,7 +98,13 @@ static unsigned char art_need_bytes(unsigned char *pBuf, unsigned char buf_size,
             if (art_jpg_pos >= art_jpg_end) break;
             uint32_t len = art_jpg_end - art_jpg_pos;
             if (len > TAG_SIZE) len = TAG_SIZE;
-            if (!target_read_slot(MP3_SLOT_ID, art_jpg_pos, TAG_OFF, len)) break;
+            if (!target_read_slot(MP3_SLOT_ID, art_jpg_pos, TAG_OFF, len)) {
+                /* LATCH it. picojpeg does not stop on an error inside a marker
+                 * it is skipping, so a truncated cover came back here for every
+                 * byte of it: 57,352 failed reads measured on one file. */
+                art_jpg_pos = art_jpg_end;
+                break;
+            }
             art_jpg_pos += len;
             art_win_len = len;
             art_win_pos = 0;

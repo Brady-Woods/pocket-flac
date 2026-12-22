@@ -934,7 +934,9 @@ static int pl_open_by_hash(uint32_t want)
     uint32_t len = pl_read_raw();
     if (!len) return 0;
 
-    uint32_t i = 0;
+    uint32_t i = 0;                      /* past a BOM, as pl_parse() does */
+    if (len >= 3u && (uint8_t)plt_get(0) == 0xEFu && (uint8_t)plt_get(1) == 0xBBu
+                  && (uint8_t)plt_get(2) == 0xBFu) i = 3u;
     while (i < len) {
         while (i < len && (plt_get(i) == '\n' || plt_get(i) == '\r')) i++;
         uint32_t a = i;

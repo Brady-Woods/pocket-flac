@@ -26,22 +26,21 @@ MEMORY {
 
 ENTRY(_start)
 
-/* 9 KB, down from 16 -- and the number is chosen to make overflow
- * ARITHMETICALLY IMPOSSIBLE rather than merely unlikely.
+/* 9 KB, down from 16 -- and the number is set by the deepest path the code
+ * can take, not by guesswork.
  *
- * Measured 2026-09-10 with -fstack-usage over every TU, flac.c and picojpeg.c
- * included (build.sh compiles those with their own flags, so a default
- * instrumented build misses them):
+ * Measured 2026-12-22 from GCC's call graph over every TU (stack_depth.py, run
+ * by the script named below):
  *
- *   largest single frame anywhere   656   (flac_decode_frame)
- *   SUM of every frame in the build 8464
- *   measured high-water on hardware ~1580 (MP3 + artwork + browser session)
+ *   deepest direct path from main   1200   (main > flac_decode_frame > ...)
+ *   deepest callback under it        912   (flac_emit > ui_draw_dynamic > ...)
+ *   largest single frame             800   (flac_decode_frame)
+ *   measured high-water on hardware ~1580  (MP3 + artwork + browser session)
  *
- * 9216 exceeds 8464, so even if every function in the firmware were nested
- * inside one another simultaneously the stack still fits. That cannot happen
- * -- the MP3 and FLAC paths are mutually exclusive, siblings do not nest, the
- * UI never runs inside the decoder -- which is the point: the guarantee does
- * not depend on any of that reasoning being right.
+ * So about 2.1 KB of 9, with no recursion and no variable-size frame. This used
+ * to argue that the SUM of every frame fitted, which needed no reasoning about
+ * who calls whom. The sum is past 9216 now, so the margin rests on the call graph
+ * instead.
  *
  * The 7 KB this frees goes to the image, which had 272 bytes of slack and was
  * silently deciding design questions because of it.
@@ -53,8 +52,8 @@ ENTRY(_start)
  * player.c watches a canary 256 bytes above the bottom as a second line.
  *
  * If a function with a very large frame is ever added, or anything recurses,
- * re-run: EXTRA_CFLAGS=-fstack-usage bash fw/build.sh */
-_stack_size = 0x2400;    /* 9 KB -- see above; 8464 is the hard ceiling */
+ * re-run .claude/skills/firmware-review/scripts/check_linux.sh */
+_stack_size = 0x2400;    /* 9 KB -- see above */
 /* 24 KB, down from 32.
  *
  * The ring sits ABOVE the image, so shrinking it moves _tag_start up and

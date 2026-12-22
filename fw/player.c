@@ -5444,11 +5444,27 @@ static void ui_idle_screen(const char *reason)
  * reload path is the only thing that puts that right. A skip leaves with
  * reload_armed instead: pl_arm_load() has already queued the load, and staying
  * for slot_changed() to notice the same switch queued it a second time. */
+static void ui_uptime_pump(void);
+
+/* No overlay can work on these screens: ui_draw_dynamic() is what paints them
+ * and it does not run here, so one left open -- or opened from here -- would be
+ * invisible and still eat every button. */
+static void ui_overlays_off(void)
+{
+    ctl_open = 0u; ctl_dirty = 0u;
+    qr_ui_open = 0u; qr_ui_dirty = 0u;
+    pl_ui_open = 0u; pl_ui_closing = 0u; pl_ui_dirty = 0u;
+    pl_ui_restore = 0u;
+    paused &= ~(uint32_t)PAUSE_QR;
+}
+
 static void ui_stuck_wait(void)
 {
     tk_poll_at = cycles() + CLK_HZ;
     for (;;) {
         poll_input();
+        ui_overlays_off();
+        ui_uptime_pump();            /* the main loop is not running to do it */
         if (reload_pending) { ui_warn_row = 0u; return; }
         /* Next/Previous work here. poll_input() had been setting skip_req on
          * these screens all along and nothing read it, so a playlist with one
@@ -5489,6 +5505,7 @@ static void ui_failed_msg(const char *l1, const char *l2)
      * while music plays. Playback having STOPPED is not routine, and a silent
      * player behind a dark screen gives the user nothing to act on. The idle
      * timer restarts from here, so it blanks again on its own. */
+    ui_overlays_off();
     ui_blank_wake();
     fb_rect(0, 0, FB_W, FB_H, UI_BG);
     fb_set_color(UI_RED, UI_BG);
@@ -5586,7 +5603,8 @@ static void ui_rate_unsupported(void)
             while (*p3) *q++ = *p3++;
         } else if (fl_reject_kind == FLR_DEPTH) {
             q = ui_dec(q, v);
-            const char *p2 = "-BIT - 24-BIT MAX";
+            /* 12-bit is refused too, and "24-BIT MAX" does not explain that. */
+            const char *p2 = (v > 24u) ? "-BIT - 24-BIT MAX" : "-BIT AUDIO";
             while (*p2) *q++ = *p2++;
         } else if (fl_reject_kind == FLR_CHANS) {
             q = ui_dec(q, v);
@@ -5608,6 +5626,7 @@ static void ui_rate_unsupported(void)
     }
     ui_warn_row = 1u;
 
+    ui_overlays_off();       /* first: the chrome will not paint under one */
     ui_blank_wake();
 
     /* Repaint the whole frame before the card.
@@ -6190,8 +6209,9 @@ static void pl_ui_tick(void)
     uint8_t  want;
     if (pl_ui_closing)
         want = (pl_ui_fade_from > p) ? (uint8_t)(pl_ui_fade_from - p) : 0u;
-    else
-        want = (p >= PL_FADE) ? (uint8_t)PL_FADE : (uint8_t)p;
+    else        /* once up it STAYS up: p starts over when cycles() wraps */
+        want = (p >= PL_FADE || pl_ui_fade >= PL_FADE) ? (uint8_t)PL_FADE
+                                                       : (uint8_t)p;
 
     if (want != pl_ui_fade) { pl_ui_fade = want; pl_ui_dirty = 1u; }
 
@@ -6853,19 +6873,23 @@ static void ui_draw_dynamic(void)
                 /* The artist, always, because that is what is written on a
                  * cassette's label. Falls back to the playlist name when the
                  * tag has no artist. */
-                const char *src = track_artist[0] ? track_artist
+                int from_tag = track_artist[0] != 0;
+                const char *src = from_tag ? track_artist
                                 : ((track_from_pl && pl_count) ? pl_name_full : "");
                 if (src[0]) {
                     /* Without the extension. Nobody writes ".m3u" on a
-                     * cassette label. */
+                     * cassette label. The playlist's name only: an artist has
+                     * none, and "Dr. Dre" came out as "Dr". */
                     char nm[PL_FULL_MAX + 1u];
                     uint32_t n = 0;
                     while (src[n] && n < PL_FULL_MAX) {
                         nm[n] = src[n]; n++;
                     }
                     nm[n] = 0;
-                    while (n && nm[n - 1u] != '.') n--;
-                    if (n > 1u) nm[n - 1u] = 0;
+                    if (!from_tag) {
+                        while (n && nm[n - 1u] != '.') n--;
+                        if (n > 1u) nm[n - 1u] = 0;
+                    }
                     /* Cannot be made smaller: the font is in the FPGA (font_rom.v) and
                      * ts_half bottoms out at TS_1X = 16px. Lightened instead, so it
                      * reads as writing on a label rather than a heading. */
@@ -7886,6 +7910,7 @@ ui_tail:
             if (art_x > prev) { ui_art_bg_range(prev, art_x - prev); dirty = 1; }
             if (right < FB_W) { ui_art_bg_range(right, FB_W - right); dirty = 1; }
             if (dirty) lrc_drawn = 0xFFFFu;   /* slide repaints over the box */
+            if (dirty && paused) ui_wave_force = 1u;   /* or it stays wiped */
             if (dirty)
                 for (uint32_t i = 0; i < UI_WAVE_N; i++) {
                     wave_drawn[i] = 0xFFu; wave_pk_drawn[i] = 0xFFu;
@@ -8171,6 +8196,7 @@ ui_tail:
         } else {
             if (ui_last_pause != 0u) {
                 ui_last_pause = 0u;
+                ui_icon_next  = cycles();   /* stale after a long pause */
                 fb_rect(lx, ly, lbl_w + 8u, FB_CELL(TS_1X), tbg);
                 fb_set_color(ui_accent, tbg);
                 fb_text_clipped(lx, ly, "PLAYING", TS_1X, TS_1X, lbl_w + 8u);
@@ -8929,6 +8955,10 @@ static void sleep_pump(void)
     sleep_tick = cycles() + CLK_HZ;
     if (sleep_sec < 0xFFFFu) sleep_sec++;
     if (sleep_sec >= sleep_min * 60u) {
+        /* Not during a track change: load_track() clears `paused`, so the stop
+         * was lost and the music played on all night. Ask again in a second. */
+        if (reload_armed || reload_pending || pl_reload_armed || pl_reload_pending)
+            return;
         sleep_min = 0;                 /* one shot; re-arm deliberately */
         stopped   = 1u;
         paused   |= 1u;
@@ -8937,14 +8967,21 @@ static void sleep_pump(void)
     }
 }
 
-/* One second, unconditionally. The blank countdown is a CONSUMER of this
- * tick now rather than the thing that drives it -- that coupling is what left
- * the wall clock stopped whenever the blank timeout was off. */
+/* The wall clock behind scrobble times, on a deadline of its OWN that advances
+ * by whole seconds. On blank_tick it lost the overshoot of every tick and began
+ * its second again at every button edge. Catches up after a load; 64 s without
+ * a call is the limit. */
+static void ui_uptime_pump(void)
+{
+    static uint32_t t0;
+    while ((uint32_t)(cycles() - t0) >= CLK_HZ) { t0 += CLK_HZ; scr_uptime++; }
+}
+
 static void ui_clock_pump(void)
 {
+    ui_uptime_pump();
     if ((int32_t)(cycles() - blank_tick) < 0) return;
     blank_tick = cycles() + CLK_HZ;
-    scr_uptime++;
 
     if (screen_blank || !blank_min) return;
     if (blank_sec < 0xFFFFu) blank_sec++;
@@ -10135,6 +10172,36 @@ static int32_t *fl_buf;            /* one blocksize of int32, from the arena */
 #include "playlist.inc"
 #include "lyrics.inc"        /* AFTER playlist.inc -- uses pl_open_try() */
 #include "settings.inc"
+
+/* Paint the player back after an overlay covered it. */
+static void ui_player_restore(void)
+{
+    /* ui_draw_chrome() paints the gradient itself -- calling it here
+       too would push ~360 rects twice for one repaint. */
+    ui_draw_chrome();
+    if (art_ready && art_shown) ui_art_draw();
+    /* The meters cache what they last drew; the overlay painted over
+     * all of it, so every column has to be considered stale. */
+    ui_wave_force = 1u;
+    for (uint32_t i = 0; i < UI_WAVE_N; i++) {
+        wave_drawn[i] = 0xFFu; wave_pk_drawn[i] = 0xFFu;
+    for (uint32_t z = 0; z < SPEC_BANDS; z++) spec_drawn[z] = 0xFFu;
+    }
+    ui_mode_dirty = 1u;
+    ui_last_info  = 0xFFFFFFFFu;
+    ui_last_sec   = 0xFFFFFFFFu;
+    ui_prog_sec   = 0xFFFFFFFFu;
+}
+
+/* A pick from the OS menu ends the scrobble code. The load paints straight over
+ * it, and a code nobody can see kept every button to itself. */
+static void qr_ui_drop(void)
+{
+    if (!qr_ui_open) return;
+    qr_ui_close();
+    pl_ui_restore = 0u;          /* done here, before LOADING is written on it */
+    ui_player_restore();
+}
 
 /* The track ended and pl_advance_auto() did not move on: play it again, or
  * park at 0:00. With Repeat Off, ANY failure to advance ends the list -- the
@@ -11837,6 +11904,7 @@ static int load_track(void)
      * already means: this track is running, not parked at 0:00. */
     stopped = 0;
     seek_req = 0;
+    rate_unsupported = 0;     /* a refusal at boot is never consumed */
     st0 = 0; REG(R_STAT0) = 0; REG(R_STAT1) = 0; REG(R_STAT2) = 0; REG(R_STAT3) = 0;
     st0 |= (1u << 0); REG(R_STAT0) = st0;            /* decoder up */
 
@@ -12196,6 +12264,7 @@ static int load_track(void)
             int e = MP3Decode(dec, &ib, &bl, pcm, 0);
             uint32_t used = (uint32_t)(before - bl);
             ring_rd += used;
+            if (ring_rd > ring_fill) ring_rd = ring_fill;
             if (e == 0) {
                 warmed += used;              /* only real frames count */
 
@@ -12585,6 +12654,7 @@ int main(void)
          * when the user PICKS a file, not when the slot is readable. The old
          * track keeps decoding through the wait, so this costs no silence. */
         if (reload_pending && !reload_armed) {
+            qr_ui_drop();
             reload_status  = REG(R_RELOAD);
 
             /* Capture what we are leaving BEFORE slot_size is replaced. */
@@ -12852,6 +12922,7 @@ int main(void)
 
         if (pl_reload_pending) {
             pl_reload_pending = 0;
+            qr_ui_drop();
             REG(R_RELOAD) = RL_PL_RELOAD;            /* ack just this bit */
             /* A notification that lands just AFTER the menu-close fallback
              * already loaded this pick is the same event twice. Without this
@@ -13111,6 +13182,7 @@ int main(void)
             /* Only the waveform changes shape; repainting the whole chrome
              * here would flash the text for no reason. */
             ui_wave_clear();
+            if (paused) ui_wave_force = 1u;     /* nothing else redraws it */
         }
 
         /* Reposition to 0:00 -- serves BOTH Start (stop, stays paused) and B
@@ -13377,6 +13449,10 @@ int main(void)
 
             uint32_t step = ui_byte_rate() * (seek_secs ? seek_secs : 5u);
             uint32_t want;
+            /* Where the DECODER is. file_pos is where the card reads have got
+             * to, up to a whole ring later -- half a second at 256 kbps, and at
+             * a low rate more than the step, so "-1s" went forwards. */
+            uint32_t here = file_pos - (ring_fill - ring_rd);
             /* Set when the TOC supplied the target, so the clock can be
              * assigned the second asked for instead of being re-derived
              * from the landed byte through the same flat average that
@@ -13536,16 +13612,16 @@ int main(void)
                 }
                 uint32_t at = xing_byte_at(tgt);
                 if (at) { want = at; seek_exact = tgt + 1u; }
-                else if (seek_req == 1u) want = file_pos + step;
-                else want = (file_pos > audio_start + step)
-                          ? file_pos - step : audio_start;
+                else if (seek_req == 1u) want = here + step;
+                else want = (here > audio_start + step)
+                          ? here - step : audio_start;
             } else if (seek_req == 1u) {
                 /* Forward stops short of the end. Backward has always clamped
                  * to audio_start; forward never did, so holding it walked
                  * file_pos past the end of the file, the refill came back empty
                  * and the EOF path advanced the track. Three seconds of tail is
                  * left so the end is audible and the track finishes normally. */
-                want = file_pos + step;
+                want = here + step;
                 uint32_t rate = ui_seek_rate();
                 if (slot_size > audio_start && rate) {
                     uint32_t last = slot_size - 3u * rate;
@@ -13565,13 +13641,14 @@ int main(void)
                  * never recovering, and why it depended on the song: it turns
                  * on where the reads first start failing.
                  *
-                 * Clamping to file_pos makes the request a no-op instead, which
-                 * the movement guard below then drops entirely. */
-                if (want < file_pos) want = file_pos;
+                 * file_pos makes the request a no-op instead, which the
+                 * movement guard below then drops entirely. */
+                if (want <= here) want = file_pos;
             } else {
-                want = (file_pos > audio_start + step)
-                     ? file_pos - step : audio_start;
+                want = (here > audio_start + step)
+                     ? here - step : audio_start;
             }
+            if (want == here) want = file_pos;      /* already there */
 
             seek_req = 0;
 
@@ -13706,21 +13783,7 @@ int main(void)
         }
         if (pl_ui_restore) {
             pl_ui_restore = 0;
-            /* ui_draw_chrome() paints the gradient itself -- calling it here
-               too would push ~360 rects twice for one repaint. */
-            ui_draw_chrome();
-            if (art_ready && art_shown) ui_art_draw();
-            /* The meters cache what they last drew; the overlay painted over
-             * all of it, so every column has to be considered stale. */
-            ui_wave_force = 1u;
-            for (uint32_t i = 0; i < UI_WAVE_N; i++) {
-                wave_drawn[i] = 0xFFu; wave_pk_drawn[i] = 0xFFu;
-            for (uint32_t z = 0; z < SPEC_BANDS; z++) spec_drawn[z] = 0xFFu;
-            }
-            ui_mode_dirty = 1u;
-            ui_last_info  = 0xFFFFFFFFu;
-            ui_last_sec   = 0xFFFFFFFFu;
-            ui_prog_sec   = 0xFFFFFFFFu;
+            ui_player_restore();
         }
         if (pl_ui_play_req) {
             pl_ui_play_req = 0;
@@ -13828,6 +13891,7 @@ int main(void)
                 continue;
             }
             if (fe != FLAC_OK) { errs++; REG(R_STAT2) = 0xC2000000u | fe; }
+            else samp_per_frame = fl.blocksize;  /* the clock's; blocks may vary */
             frames++;
 #if UI_SHOW_SEEK_DIAG
             /* The three frames after a seek, exactly as the decoder saw them.
@@ -13855,7 +13919,7 @@ int main(void)
              * running the accumulator far more often.
              *
              * The accumulator is also the cheaper of the two: samp_per_frame
-             * is fl.max_blocksize and samprate is fl.rate, so it is adds and
+             * is this frame's blocksize and samprate is fl.rate, so it is adds and
              * compares in place of a 64-bit divide (__udivdi3, hundreds of
              * cycles on RV32) once per frame. */
             st0 |= (1u << 3);
@@ -13876,6 +13940,10 @@ int main(void)
         int before = bytesLeft;
         int err = MP3Decode(dec, &inbuf, &bytesLeft, pcm, 0);
         ring_rd += (uint32_t)(before - bytesLeft);
+        /* Helix can take more than it was given (bytesLeft goes negative) when
+         * a sync lands within a header of the end. Past ring_fill, "bytes in
+         * the ring" wraps to four billion and nothing is ever refilled. */
+        if (ring_rd > ring_fill) ring_rd = ring_fill;
 
         if (err) {
             errs++;

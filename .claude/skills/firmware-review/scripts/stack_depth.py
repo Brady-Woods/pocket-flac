@@ -2,8 +2,8 @@
 """Deepest direct-call stack path from main, from GCC -fcallgraph-info=su files.
 
 Calls through function pointers are not followed, so they are listed: add the
-callback's own depth by hand (flac_pull and flac_emit under flac_decode_frame,
-the picojpeg reader under art_decode).
+callback's own depth by hand. The ones this firmware uses are printed too:
+flac_pull and flac_emit under flac_decode_frame, art_need_bytes under art_decode.
 """
 import glob
 import re
@@ -44,3 +44,7 @@ total, path = depth("main", frozenset())
 print(f"deepest direct path {total} B:", " > ".join(path))
 print("pointer calls from:", ", ".join(sorted(k.split(":")[-1] for k, v in calls.items()
                                               if "__indirect_call" in v)))
+for cb in ("flac_pull", "flac_emit", "flac_probe_pull", "flac_skip_bytes", "art_need_bytes"):
+    for fn in [f for f in frame if f.split(":")[-1] == cb]:
+        d, p = depth(fn, frozenset())
+        print(f"callback {d} B:", " > ".join(p))

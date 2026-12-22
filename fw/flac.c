@@ -646,6 +646,7 @@ static flac_err subframe(flac_t *f, int32_t *out, uint32_t bps)
     uint32_t type  = bits(f, 6);
     uint32_t wasted = 0;
     if (bits(f, 1)) wasted = unary(f) + 1u;
+    if (wasted >= bps) return FLAC_ERR_DATA;   /* bps would wrap and drain the file */
     bps -= wasted;
 
     uint32_t n = f->blocksize;
@@ -790,6 +791,7 @@ static flac_err subframe_stream(flac_t *f, uint32_t bps, uint32_t out_bps,
     uint32_t type = bits(f, 6);
     uint32_t wasted = 0;
     if (bits(f, 1)) wasted = unary(f) + 1u;
+    if (wasted >= bps) return FLAC_ERR_DATA;   /* bps would wrap and drain the file */
     bps -= wasted;
 
     int16_t pcm[128];

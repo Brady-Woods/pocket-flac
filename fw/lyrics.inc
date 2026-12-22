@@ -41,6 +41,7 @@ static void lrc_clear(void)
      * Same shape as the fl_first_frame leak: per-track state that nothing
      * reset on a track change. */
     lrc_drawn = 0xFFFFu;
+    lrc_line_idx = 0xFFFFu;     /* and the staged TEXT, keyed the same way */
 }
 
 /* Read the whole file. Same shrinking ladder as pl_read_raw(), and for the same
@@ -291,14 +292,15 @@ static uint32_t lrc_uslt_decode(uint32_t pos, uint32_t len)
     uint32_t off  = s, have = want;
     uint32_t fp   = pos + want;           /* next unread file offset */
     uint32_t end  = pos + len;
+    int      ended = 0;                   /* stopped for any reason but space */
 
     while (out + 4u < LRC_TEXT_MAX) {
         if (off + (wide ? 1u : 0u) >= have) {
-            if (fp >= end) break;
+            if (fp >= end) { ended = 1; break; }
             uint32_t n = end - fp;
             if (n > TAG_SIZE) n = TAG_SIZE;
             if (wide) n &= ~1u;
-            if (!n || !target_read_slot(MP3_SLOT_ID, fp, TAG_OFF, n)) break;
+            if (!n || !target_read_slot(MP3_SLOT_ID, fp, TAG_OFF, n)) { ended = 1; break; }
             off = 0; have = n; fp += n;
             continue;
         }
@@ -307,12 +309,12 @@ static uint32_t lrc_uslt_decode(uint32_t pos, uint32_t len)
             uint32_t u = be ? (((uint32_t)tagbuf[off] << 8) | tagbuf[off + 1u])
                             : (((uint32_t)tagbuf[off + 1u] << 8) | tagbuf[off]);
             off += 2u;
-            if (!u) break;
+            if (!u) { ended = 1; break; }
             if (u >= 0xD800u && u < 0xE000u) { if (u < 0xDC00u) off += 2u; u = '?'; }
             o2 = u8_put_lrc(out, LRC_TEXT_MAX, u);
         } else {
             uint8_t c = tagbuf[off++];
-            if (!c) break;
+            if (!c) { ended = 1; break; }
             if (enc == 3u) {              /* already UTF-8: copy verbatim */
                 if (out + 1u >= LRC_TEXT_MAX) break;
                 lrc_set(out, (char)c);
@@ -324,6 +326,9 @@ static uint32_t lrc_uslt_decode(uint32_t pos, uint32_t len)
         if (o2 == out) break;
         out = o2;
     }
+    /* This loop stops up to four bytes short, where a whole character might not
+     * fit, and lrc_parse() knows a cut sheet by a FULL buffer. Fill it. */
+    if (!ended) while (out + 1u < LRC_TEXT_MAX) lrc_set(out++, ' ');
     lrc_set(out, 0);
     return out;
 }
