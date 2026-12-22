@@ -1425,6 +1425,17 @@ static uint32_t stop_req;
  * sits above both includes. */
 static void pl_reorder(void);
 static void pl_resync(uint16_t file_idx);
+
+/* shuffle_on just changed, by button or from the Core Settings menu. */
+static void pl_shuffle_changed(void)
+{
+    if (shuffle_on) pl_rng = cycles() | 1u;
+    if (pl_count) {
+        uint16_t cur = pl_order[pl_pos];
+        pl_reorder();
+        pl_resync(cur);                  /* keep playing what is playing */
+    }
+}
 static uint16_t pl_live_count(void);
 static uint16_t pl_live_ordinal(uint16_t pos);
 static int pl_skip(int delta);
@@ -1511,10 +1522,14 @@ static uint32_t menu_at;          /* cycles() when the OS menu was last open    
  * user does anyway, is the remedy. */
 #define POLL_NEAR_MENU (CLK_HZ * 15u)   /* how long after the menu shuts */
 
-static int near_menu(void)
-{
-    return (int32_t)(cycles() - menu_at) < (int32_t)POLL_NEAR_MENU;
-}
+/* A FLAG that poll_input() clears, not a comparison made on demand. menu_at is
+ * never refreshed while the menu stays shut, and an old timestamp compares as
+ * recent again for half of every 64 s counter wrap -- which put these polls
+ * back into the middle of ordinary playback. Starts set, so the first 15 s
+ * after launch are covered. */
+static uint8_t menu_near = 1u;
+
+static int near_menu(void) { return menu_near; }
 
 static int audio_cushion(void);    /* defined below, once RING_SIZE exists */
 static uint32_t pl_poll_at;       /* next periodic slot-3 identity check         */
@@ -1623,7 +1638,6 @@ static void ui_blank_wake(void);
 static uint8_t eq_apply;             /* preset changed: tell the RTL */
 
 static uint32_t seek_req;                /* +1 forward, -1 back (as unsigned) */
-static uint32_t soft_restart_req;  /* probe: reposition only, keeps the known-good tag */
 static uint32_t reload_pending;
 static int      reload_armed;      /* reload seen, waiting out the settle delay */
 static uint32_t reload_at;         /* hard deadline: act even if never confirmed */
@@ -2303,8 +2317,10 @@ static uint8_t  scr_epoch;      /* scr_start is UTC, not uptime    */
 static void scr_field(uint32_t w, const char *t, uint32_t cap)
 {
     psr_seek(w);
-    uint32_t i = 0;
-    while (i + 1u < cap && t[i]) { psr_put((uint16_t)(uint8_t)t[i]); i++; }
+    uint32_t n = 0;
+    while (n + 1u < cap && t[n]) n++;
+    n = u8_trim(t, n);        /* half a character makes the web page reject it */
+    for (uint32_t i = 0; i < n; i++) psr_put((uint16_t)(uint8_t)t[i]);
     psr_put(0);
 }
 
@@ -2323,12 +2339,17 @@ static void scr_log(void)
     scr_n++;
 }
 
-/* One decoded second of the current track. */
+static uint32_t ui_total_secs(void);
+
+/* One decoded second of the current track. The length is the DISPLAYED one:
+ * track_secs is 0 on an MP3 with no Xing/VBRI header, and those never logged. */
 static void scr_second(void)
 {
     scr_played++;
-    if (scr_done || track_secs < 30u) return;
-    uint32_t want = track_secs / 2u;
+    if (scr_done) return;
+    uint32_t total = ui_total_secs();
+    if (total < 30u) return;
+    uint32_t want = total / 2u;
     if (want > 240u) want = 240u;        /* four minutes caps it */
     if (scr_played >= want) { scr_log(); scr_done = 1u; }
 }
@@ -5417,11 +5438,12 @@ static void ui_idle_screen(const char *reason)
  * nothing but ui_rate_unsupported ever sets it, so on the other path it is a
  * no-op -- and one copy cannot drift from itself.
  *
- * Nothing here returns into the main loop under its own steam. Every exit is
+ * Nothing here returns into the main loop under its own steam. A pick leaves by
  * reload_pending, because after a refusal the decoder has been re-inited to
  * MP3 while the slot still holds the file that was rejected; the ordinary
- * reload path is the only thing that puts that right. A skip reaches the same
- * exit the long way round, by issuing its 0192 and letting APF answer. */
+ * reload path is the only thing that puts that right. A skip leaves with
+ * reload_armed instead: pl_arm_load() has already queued the load, and staying
+ * for slot_changed() to notice the same switch queued it a second time. */
 static void ui_stuck_wait(void)
 {
     tk_poll_at = cycles() + CLK_HZ;
@@ -5439,7 +5461,11 @@ static void ui_stuck_wait(void)
          * is nothing else to try. */
         if (skip_req) {
             uint32_t d = skip_req; skip_req = 0;
-            if (pl_count) pl_skip(d == 1u ? 1 : -1);
+            if (pl_count && pl_skip(d == 1u ? 1 : -1)) {
+                ring_fill = 0; ring_rd = 0;      /* the refused file's bytes */
+                ui_warn_row = 0u;
+                return;
+            }
         }
         /* poll_input() only sees the 008A NOTIFICATION, so a missed one left
          * these screens with no way out and the next pick appeared to do
@@ -8938,6 +8964,7 @@ static void poll_input(void)
     static uint32_t sel_t0;              /* when Select went down              */
     static uint8_t  sel_held;            /* the hold action already ran        */
     static uint32_t pl_rep_at;           /* next overlay scroll repeat         */
+    static uint32_t wake_eat;            /* held since they woke the screen    */
     uint32_t in   = REG(R_INPUT);
     uint32_t keys = in & 0xFFFFu;
     uint32_t edge = keys & ~prev;        /* rising edges only  */
@@ -8956,7 +8983,15 @@ static void poll_input(void)
          * blank. Clearing keys too, so a button already held cannot trigger a
          * hold action either; `prev` was assigned above and still carries the
          * real state, so the next pass sees correct edges. */
+        wake_eat = keys;
         edge = 0; fall = 0; keys = 0;
+    } else if (wake_eat) {
+        /* The press that woke the screen is still down on the passes after it.
+         * Swallow it until it is let go, release included, or a wake with
+         * Left/Right skips and a wake with Select opens the browser. */
+        uint32_t e = wake_eat;
+        wake_eat &= keys;
+        edge &= ~e; fall &= ~e; keys &= ~e;
     }
 
     /* ---- the overlay owns most of the pad while it is up -------------------
@@ -9478,12 +9513,7 @@ static void poll_input(void)
         if (edge & KEY_R1) {
             sel_used   = 1;
             shuffle_on = (uint8_t)!shuffle_on;
-            if (shuffle_on) pl_rng = cycles() | 1u;
-            if (pl_count) {
-                uint16_t cur = pl_order[pl_pos];
-                pl_reorder();
-                pl_resync(cur);          /* keep playing what is playing */
-            }
+            pl_shuffle_changed();
             ui_toast_msg(shuffle_on ? "SHUFFLE ON" : "SHUFFLE OFF");
             ui_mode_dirty = 1u;
             settings_mark_dirty();
@@ -9548,8 +9578,11 @@ static void poll_input(void)
     if (in & IN_MENU) {
         if (!menu_was) { set_flush_now = 1u; menu_was = 1u; }
         menu_at = cycles();             /* keeps the backstops quick nearby */
+        menu_near = 1u;
         paused |= 2u;
     } else {
+        if (menu_near && (uint32_t)(cycles() - menu_at) >= POLL_NEAR_MENU)
+            menu_near = 0u;
         /* CLOSING edge: the moment a pick has just been made. Ask about BOTH
          * slots -- this used to ask only about the playlist, which is why the
          * track slot needed a poll running all through playback to cover it. */
@@ -9588,6 +9621,7 @@ static inline void pcm_flush(void)
 
 static uint32_t rd_seq0, rd_deadline, rd_len;
 static int      rd_pending, rd_ok;
+static uint8_t  rd_refused;     /* never issued: channel stuck on an old command */
 
 static uint8_t  eof_hit;  /* a refill ran off the end: the file's true extent */
 static uint8_t  sw_prev_head[16];   /* head of the song being left */
@@ -9600,10 +9634,30 @@ static uint32_t eof_fails;
 static int  target_read_poll(void);
 static void refill_drain(void);
 
+/* Is the command channel free to take another command?
+ *
+ * Our timeouts stop WAITING; they do not stop the command. tgt_cmd.v ignores
+ * `go` while it is busy, and the abandoned command's late completion still
+ * bumps `seq` -- so the next command was dropped and then reported as a
+ * success, with nothing or the wrong data delivered. Free is the normal case
+ * and costs one register read. Bounded, so a dead channel is a failure rather
+ * than a hang. */
+static int tgt_ready(void)
+{
+    uint32_t t0 = cycles();
+    while (REG(R_TGT_GO) & 1u)
+        if ((uint32_t)(cycles() - t0) > CLK_HZ / 2u) return 0;
+    return 1;
+}
+
 static void target_read_start_slot(uint32_t slot, uint32_t off,
                                    uint32_t dst_off, uint32_t len)
 {
     refill_drain();                     /* exactly one command in flight, ever */
+    rd_len     = len;
+    rd_pending = 1;
+    rd_refused = (uint8_t)!tgt_ready();
+    if (rd_refused) return;             /* the next poll reports the failure */
     rd_seq0 = (REG(R_TGT_GO) >> 8) & 0xFFu;
 
     REG(R_TGT_ID)  = slot;
@@ -9612,9 +9666,7 @@ static void target_read_start_slot(uint32_t slot, uint32_t off,
     REG(R_TGT_LEN) = len;
     REG(R_TGT_GO)  = TGT_READ;
 
-    rd_len      = len;
     rd_deadline = cycles() + CLK_HZ * 5u;
-    rd_pending  = 1;
 }
 
 static void target_read_start(uint32_t off, uint32_t dst_off, uint32_t len)
@@ -9638,6 +9690,7 @@ static void refill_drain(void)
  * boot read worked and every later one did not. See tgt_cmd.v. */
 static int target_read_poll(void)
 {
+    if (rd_refused) { rd_ok = 0; return 1; }
     uint32_t s = REG(R_TGT_GO);
     if (((s >> 8) & 0xFFu) != rd_seq0) { rd_ok = (((s >> 2) & 7u) == 0u); return 1; }
     if ((int32_t)(cycles() - rd_deadline) >= 0) { rd_ok = 0; return 1; }
@@ -9759,6 +9812,24 @@ static int probe_readable(uint32_t off)
     return 1;
 }
 
+/* Learn whether this host clamps, and what a clamped read looks like.
+ *
+ * 60 MB is past the end of nearly everything, and there the first read fails
+ * and settles it. When it answers, the file may simply BE that long, so the
+ * reference comes from an offset no real file reaches. Taking it at 60 MB made
+ * a 63 MB file measure as 60. */
+#define PROBE_FAR 0x7FFFF000u
+#define PROBE_MAX (1u << 31)        /* the doubling stops here */
+
+static void probe_take_ref(void)
+{
+    volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(UNCACHED + TAG_OFF);
+    probe_clamps = 0;                  /* or probe_readable() tests the old one */
+    if (probe_readable(60u << 20) && probe_readable(PROBE_FAR)) {
+        probe_clamp_ref = *w;
+        probe_clamps    = 1;
+    }
+}
 
 /* ------------------------------------------------- the same search, in steps
  *
@@ -9840,26 +9911,17 @@ static int size_probe_step(void)
 
     switch (szp_phase) {
     case 1:
-        probe_clamps = 0;
-        {
-            volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(UNCACHED + TAG_OFF);
-            *w = 0xA5A5A5A5u;
-            if (target_read_slot(MP3_SLOT_ID, 60u << 20, TAG_OFF, 512u) &&
-                *w != 0xA5A5A5A5u) {
-                probe_clamp_ref = *w;
-                probe_clamps    = 1;
-            }
-        }
+        probe_take_ref();
         if (!probe_readable(0)) { szp_phase = 4u; return 0; }
         szp_phase = 2u;
         return 0;
 
     case 2:
-        if (szp_hi < (1u << 26) && probe_readable(szp_hi)) {
+        if (szp_hi < PROBE_MAX && probe_readable(szp_hi)) {
             szp_lo = szp_hi; szp_hi <<= 1;
             return 0;
         }
-        if (szp_hi >= (1u << 26)) { szp_phase = 4u; return 0; }   /* runaway */
+        if (szp_hi >= PROBE_MAX) { szp_phase = 4u; return 0; }    /* runaway */
         szp_phase = 3u;
         return 0;
 
@@ -9893,22 +9955,13 @@ static int size_probe_step(void)
  * the answer is needed before the seek it was asked for. */
 static uint32_t probe_file_size(void)
 {
-    probe_clamps = 0;
-    {
-        volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(UNCACHED + TAG_OFF);
-        *w = 0xA5A5A5A5u;
-        if (target_read_slot(MP3_SLOT_ID, 60u << 20, TAG_OFF, 512u) &&
-            *w != 0xA5A5A5A5u) {
-            probe_clamp_ref = *w;
-            probe_clamps    = 1;
-        }
-    }
+    probe_take_ref();
 
     if (!probe_readable(0)) return 0;
 
     uint32_t lo = 0, hi = 1u << 22;                    /* start at 4 MB */
-    while (hi < (1u << 26) && probe_readable(hi)) { lo = hi; hi <<= 1; }
-    if (hi >= (1u << 26) && probe_readable(hi)) return 0;   /* runaway */
+    while (hi < PROBE_MAX && probe_readable(hi)) { lo = hi; hi <<= 1; }
+    if (hi >= PROBE_MAX) return 0;                          /* runaway */
 
     while (hi - lo > 4096u) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -9955,6 +10008,7 @@ static uint32_t slot_id_query(int want_name)
      * state. Kept because the command layer requires exactly one in flight, and
      * a future caller must not have to know that. */
     refill_drain();                     /* one command in flight, ever */
+    if (!tgt_ready()) return 0;         /* 0 = unknown */
     uint32_t seq0 = (REG(R_TGT_GO) >> 8) & 0xFFu;
     REG(R_TGT_ID) = MP3_SLOT_ID;
     REG(R_TGT_GO) = TGT_GETFILE;
@@ -10081,6 +10135,25 @@ static int32_t *fl_buf;            /* one blocksize of int32, from the arena */
 #include "playlist.inc"
 #include "lyrics.inc"        /* AFTER playlist.inc -- uses pl_open_try() */
 #include "settings.inc"
+
+/* The track ended and pl_advance_auto() did not move on: play it again, or
+ * park at 0:00. With Repeat Off, ANY failure to advance ends the list -- the
+ * entries left may all be missing, and testing for the last position alone
+ * looped the track before them for ever.
+ *
+ * Through stop_req, the reposition body B and Start use. The path this
+ * replaced rebuilt the MP3 decoder on every format, which could not even be
+ * allocated beside a FLAC's block buffer, and left the clock running on. */
+static void track_replay(void)
+{
+    if (pl_count && rep_mode == REP_OFF) {
+        paused |= 1u;
+        /* Otherwise the failed walk has already said what was wrong. */
+        if (pl_pos + 1u >= pl_count) ui_toast_msg("END OF PLAYLIST");
+    }
+    fl_seek_intent = 0;
+    stop_req = 1u;
+}
 
 /* Slide unconsumed bytes down and pull in ONE chunk. Compaction keeps Helix's
  * input pointer arithmetic simple -- it wants a flat span, not a wrap. */
@@ -11024,7 +11097,7 @@ static int id3_find_text(const uint8_t *ring, uint32_t avail,
             : (((uint32_t)ring[p+4] << 24) | ((uint32_t)ring[p+5] << 16) |
                ((uint32_t)ring[p+6] << 8)  |  (uint32_t)ring[p+7]);
 
-        if (fsize == 0 || p + 10 + fsize > scan_limit) break;
+        if (fsize == 0 || fsize > scan_limit - p - 10u) break;   /* p + fsize can wrap */
 
         if (ring[p] == (uint8_t)frame_id[0] && ring[p+1] == (uint8_t)frame_id[1] &&
             ring[p+2] == (uint8_t)frame_id[2] && ring[p+3] == (uint8_t)frame_id[3] &&
@@ -11148,7 +11221,7 @@ static void id3_walk_collect(uint32_t tag_len)
                ((uint32_t)(h[6] & 0x7Fu) << 7)  |  (uint32_t)(h[7] & 0x7Fu))
             : (((uint32_t)h[4] << 24) | ((uint32_t)h[5] << 16) |
                ((uint32_t)h[6] << 8)  |  (uint32_t)h[7]);
-        if (!fsize || p + 10u + fsize > tag_len) return;
+        if (!fsize || fsize > tag_len - p - 10u) return;   /* p + fsize can wrap */
 
         for (uint32_t k = 0; k < 7u; k++) {
             if (dst[k][0]) continue;                   /* already have it */
@@ -11400,6 +11473,13 @@ static int read_track_head(void)
      * Detected here because everything below is ID3-shaped: tag length, the
      * settle-compare on the tag bytes, audio_start. None of it applies to a
      * FLAC, whose metadata the decoder consumes itself. */
+    /* What the LAST file declared about itself, dropped before the split: a
+     * FLAC never gets as far as the MP3 path's own resets, and inherited the
+     * previous MP3's length as its file size. */
+    track_bytes  = 0;
+    size_suspect = 0;
+    xing_toc_ok  = 0;
+
     if (ring[0] == 'f' && ring[1] == 'L' && ring[2] == 'a' && ring[3] == 'C') {
         track_fmt   = FMT_FLAC;
         audio_start = 0;
@@ -11566,8 +11646,6 @@ static int read_track_head(void)
         if (!target_read(skip, RING_OFF, REFILL_CHUNK)) return 0;
         ring_fill = REFILL_CHUNK;
     }
-    track_bytes  = 0;
-    size_suspect = 0;
     track_frames = vbr_frame_count();
 
     /* CROSS-CHECK the directory against the file's own account of itself.
@@ -11758,7 +11836,7 @@ static int load_track(void)
      * a second play/pause to clear. Clearing it here is what `paused = 0`
      * already means: this track is running, not parked at 0:00. */
     stopped = 0;
-    seek_req = 0; soft_restart_req = 0;
+    seek_req = 0;
     st0 = 0; REG(R_STAT0) = 0; REG(R_STAT1) = 0; REG(R_STAT2) = 0; REG(R_STAT3) = 0;
     st0 |= (1u << 0); REG(R_STAT0) = st0;            /* decoder up */
 
@@ -13035,42 +13113,6 @@ int main(void)
             ui_wave_clear();
         }
 
-        /* Probe-driven correction: jump to the audio_start it just proved
-         * right, keeping the tag it just recovered. Deliberately does not go
-         * through load_track(), which would re-read the head. */
-        if (soft_restart_req) {
-            soft_restart_req = 0;
-            if (dec) MP3FreeDecoder(dec);
-            dec = MP3InitDecoder();
-            if (!dec) { REG(R_STAT2) = 0xF0000000u; ui_load_failed(); continue; }
-            pcm_flush();
-            refill_drain();
-            frames = 0; errs = 0; rate_set = 0; min_level = 0xFFFFFFFFu;
-    /* Unity until proven otherwise. An MP3 carries no Vorbis comments, and
-     * a FLAC without ReplayGain tags must not inherit the previous track's
-     * gain -- that would present as "one album plays quiet" and be close to
-     * untraceable. Both track-reset sites do it. */
-#if REPLAYGAIN
-    rg_update(0, 0, 0, 0);
-#endif
-    /* A new track makes any pending seek intent meaningless: ui_sec has
-     * gone back to 0 while the intent still refers to the OLD track's
-     * timeline. It was never cleared here, which is why loading one
-     * track and then another made the seek wedge reproducible when the
-     * second track alone did not -- user, 2026-10-02.
-     *
-     * This matters MORE since the staleness window was widened to 300 to
-     * fix the step collision: at 30 a stale cross-track intent was simply
-     * ignored, at 300 it would be trusted. Widening that window without
-     * this reset would have traded one wedge for another. */
-    fl_seek_intent = 0;
-            track_kbps = 0; track_hz = 0;
-            file_pos  = audio_start;
-            ring_fill = 0; ring_rd = 0;
-            if (!prefill()) { st0 |= (1u << 4); REG(R_STAT0) = st0; }
-            continue;
-        }
-
         /* Reposition to 0:00 -- serves BOTH Start (stop, stays paused) and B
          * (restart, keeps playing). One body, differing only in the pause
          * flags poll_input set.
@@ -13155,12 +13197,33 @@ int main(void)
              * repositioning that would land after this one. */
             if (!idle && rate && slot_size && want < slot_size
                 && !reload_pending && !reload_armed && !stop_req) {
+                /* Aim the way a manual seek does. `want` is the flat average,
+                 * seconds out on anything variable while the clock claimed the
+                 * exact time; it stays only as the fallback. */
+                uint32_t sec = resume_at, at = 0, fr = 0;
+                if (track_fmt == FMT_FLAC && fl.rate) {
+                    uint64_t landed = 0;
+                    at = flac_seek_locate((uint64_t)resume_at * (uint64_t)fl.rate,
+                                          &landed);
+                    if (at) sec = (uint32_t)(landed / (uint64_t)fl.rate);
+                    if (fl.max_blocksize)
+                        fr = (uint32_t)((uint64_t)sec * (uint64_t)fl.rate
+                                        / (uint64_t)fl.max_blocksize);
+                } else if (track_fmt == FMT_MP3) {
+                    at = xing_byte_at(resume_at);
+                }
+                if (at) want = at;
                 pcm_flush();
                 refill_drain();
                 file_pos  = want;
                 ring_fill = 0; ring_rd = 0;
-                frames = 0; min_level = 0xFFFFFFFFu;
-                ui_sec = resume_at; ui_sec_acc = 0;
+                if (track_fmt == FMT_FLAC) {
+                    flac_flush_input(&fl);   /* or it decodes the old position */
+                    flac_stall = 0;
+                    fl_meter_n = 0;
+                }
+                frames = fr; ui_last_frames = fr; min_level = 0xFFFFFFFFu;
+                ui_sec = sec; ui_sec_acc = 0;
                 ui_last_sec = 0xFFFFFFFFu; ui_prog_sec = 0xFFFFFFFFu;
                 ui_last_pause = 0xFFFFFFFFu;
                 /* Restart the measurement window here, exactly as a manual
@@ -13724,12 +13787,7 @@ int main(void)
                  * non-repeating list), and the old replay-this-track behaviour
                  * is the fallback -- so a single file still loops as before. */
                 if (pl_advance_auto()) { ui_mode_dirty = 1; continue; }
-                if (pl_count && rep_mode == REP_OFF &&
-                    pl_pos + 1u >= pl_count) {
-                    paused |= 1u;              /* end of the list: stop here */
-                    ui_toast_msg("END OF PLAYLIST");
-                }
-                soft_restart_req = 1;
+                track_replay();
                 continue;
             }
             st0 |= (1u << 5); REG(R_STAT0) = st0;
@@ -13766,12 +13824,7 @@ int main(void)
              * not here: once per frame is 9.6 Hz and looks delayed. */
             if (fe == FLAC_END || fe == FLAC_ERR_SHORT) {
                 if (pl_advance_auto()) { ui_mode_dirty = 1; continue; }
-                if (pl_count && rep_mode == REP_OFF &&
-                    pl_pos + 1u >= pl_count) {
-                    paused |= 1u;
-                    ui_toast_msg("END OF PLAYLIST");
-                }
-                soft_restart_req = 1;
+                track_replay();
                 continue;
             }
             if (fe != FLAC_OK) { errs++; REG(R_STAT2) = 0xC2000000u | fe; }

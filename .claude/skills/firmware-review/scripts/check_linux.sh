@@ -58,7 +58,7 @@ python3 "$HERE/stack_depth.py" "$C"
 
 echo "== host checks"
 cd "$B"
-for t in extinf hash lrc resume text toc trunc uslt vbr wrap; do
+for t in edge extinf hash lrc resume text toc trunc uslt vbr wrap; do
     if timeout 300 python3 "tools/host/${t}_check.py" > "$WORK/$t.log" 2>&1; then echo "PASS $t"
     else echo "FAIL $t  ($WORK/$t.log)"; rc=1; fi
 done

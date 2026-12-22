@@ -80,6 +80,7 @@ static int pl_cmd(uint32_t sel, uint32_t slot, uint32_t timeout_cycles)
 {
     refill_drain();                       /* one command in flight, ever */
     pl_cmd_timedout = 0; pl_cmd_code = 0;
+    if (!tgt_ready()) { pl_cmd_timedout = 1; return 0; }
     uint32_t seq0 = (REG(R_TGT_GO) >> 8) & 0xFFu;
     REG(R_TGT_ID) = slot;
     REG(R_TGT_GO) = sel;

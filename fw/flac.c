@@ -57,7 +57,7 @@ static int need(flac_t *f, uint32_t n)
 static uint32_t bits(flac_t *f, uint32_t n)
 {
     if (!n) return 0;
-    if (f->bitcnt < n && !need(f, n)) return 0;
+    if (f->bitcnt < n && !need(f, n)) { f->under = 1u; return 0; }
     f->bitcnt -= n;
     return (uint32_t)((f->bitacc >> f->bitcnt)
                       & (n == 32u ? 0xFFFFFFFFu : ((1u << n) - 1u)));
@@ -84,7 +84,7 @@ static uint32_t unary(flac_t *f)
 {
     uint32_t n = 0;
     for (;;) {
-        if (!f->bitcnt && !need(f, 1)) return n;
+        if (!f->bitcnt && !need(f, 1)) { f->under = 1u; return n; }
 
         uint64_t win = f->bitacc & (((uint64_t)1 << f->bitcnt) - 1u);
         if (win) {
@@ -527,6 +527,7 @@ static flac_err rice_init(flac_t *f, rice_t *r, uint32_t order)
     r->parts = 1u << porder;
     if (f->blocksize % r->parts) return FLAC_ERR_DATA;
     r->per   = f->blocksize / r->parts;
+    if (order > r->per) return FLAC_ERR_DATA;     /* `left` would wrap */
     r->order = order;
     r->part  = 0;
     r->left  = 0;
@@ -567,6 +568,10 @@ static flac_err residual(flac_t *f, uint32_t order, int32_t *out)
     uint32_t porder = bits(f, 4);
     uint32_t parts  = 1u << porder;
     if (f->blocksize % parts) return FLAC_ERR_DATA;
+    /* The first partition holds the warm-up too, so an order larger than it is
+     * a corrupt header -- and `count` below would wrap to four billion writes,
+     * over every byte of RAM. */
+    if (order > f->blocksize / parts) return FLAC_ERR_DATA;
 
     uint32_t idx = 0;
     for (uint32_t p = 0; p < parts; p++) {
@@ -587,7 +592,9 @@ static flac_err residual(flac_t *f, uint32_t order, int32_t *out)
                                       :  (int32_t)(v >> 1);
             }
         }
-        if (f->eof) return FLAC_ERR_SHORT;
+        /* `under`, not `eof`: rice_fast() reads 32 bits ahead, so the last
+         * frame of a file always reaches eof with every bit it needs present. */
+        if (f->under) return FLAC_ERR_SHORT;
     }
     return FLAC_OK;
 }
@@ -650,6 +657,7 @@ static flac_err subframe(flac_t *f, int32_t *out, uint32_t bps)
         for (uint32_t i = 0; i < n; i++) out[i] = sbits(f, bps);
     } else if (type >= 8u && type <= 12u) { /* FIXED, order 0..4 */
         uint32_t order = type - 8u;
+        if (order > n) return FLAC_ERR_DATA;
         for (uint32_t i = 0; i < order; i++) out[i] = sbits(f, bps);
 #if FLAC_PROFILE
         flac_order = (uint8_t)order; flac_type = 1u;
@@ -668,6 +676,7 @@ static flac_err subframe(flac_t *f, int32_t *out, uint32_t bps)
         PROF_ADD(flac_lpc_cyc);
     } else if (type >= 32u) {               /* LPC, order 1..32 */
         uint32_t order = type - 31u;
+        if (order > n) return FLAC_ERR_DATA;
         for (uint32_t i = 0; i < order; i++) out[i] = sbits(f, bps);
         uint32_t prec  = bits(f, 4) + 1u;
         int32_t  shift = sbits(f, 5);
@@ -863,7 +872,7 @@ static flac_err subframe_stream(flac_t *f, uint32_t bps, uint32_t out_bps,
     #undef EMIT
 
     if (k) sink(sctx, pcm, k);
-    return f->eof ? FLAC_ERR_SHORT : FLAC_OK;
+    return f->under ? FLAC_ERR_SHORT : FLAC_OK;
 }
 
 /* ---------------------------------------------------------------- frame */
@@ -884,7 +893,7 @@ void flac_flush_input(flac_t *f)
 {
     f->have = 0; f->pos = 0;
     f->bitacc = 0; f->bitcnt = 0;
-    f->eof = 0;
+    f->eof = 0; f->under = 0;
 }
 
 /* Finds the next frame header and stops, leaving its position in
@@ -911,6 +920,7 @@ flac_err flac_probe_frame(flac_t *f)
 flac_err flac_decode_frame(flac_t *f, flac_sink_fn sink, void *sink_ctx)
 {
     if (f->eof && f->pos >= f->have) return FLAC_END;
+    f->under = 0;
 
     flac_err e = frame_header(f);
     if (e) return (f->eof && e == FLAC_ERR_SHORT) ? FLAC_END : e;

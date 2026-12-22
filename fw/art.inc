@@ -130,7 +130,7 @@ static int art_find_apic(uint32_t tag_len)
                ((uint32_t)(tagbuf[6] & 0x7Fu) << 7)  |  (uint32_t)(tagbuf[7] & 0x7Fu))
             : (((uint32_t)tagbuf[4] << 24) | ((uint32_t)tagbuf[5] << 16) |
                ((uint32_t)tagbuf[6] << 8)  |  (uint32_t)tagbuf[7]);
-        if (!fsize || p + 10u + fsize > tag_len) return 0;
+        if (!fsize || fsize > tag_len - p - 10u) return 0;   /* p + fsize can wrap */
 
         if (tagbuf[0] == 'A' && tagbuf[1] == 'P' &&
             tagbuf[2] == 'I' && tagbuf[3] == 'C') {

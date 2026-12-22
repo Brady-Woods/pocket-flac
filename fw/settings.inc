@@ -237,7 +237,13 @@ static int settings_poll_menu(void)
     for (uint32_t w = 0; w < SW_N; w++)
         if (set_rd(w) != set_pub[w]) { changed = 1; break; }
     if (!changed) return 0;
+    uint8_t shuf_was = shuffle_on, viz_was = viz_mode;
     settings_load();
+    /* The words alone are not the feature: do what the buttons do. */
+    if (shuffle_on != shuf_was) pl_shuffle_changed();
+    if (viz_mode != viz_was && viz_mode == VIZ_LYRICS && !lrc_n && !idle) {
+        lrc_load(); lrc_clip_notice();
+    }
     settings_store();          /* re-publish so pub[] tracks again */
     return 1;
 }

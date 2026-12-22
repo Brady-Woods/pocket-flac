@@ -355,7 +355,7 @@ static uint32_t lrc_tag_load(void)
                ((uint32_t)(h[6] & 0x7Fu) << 7)  |  (uint32_t)(h[7] & 0x7Fu))
             : (((uint32_t)h[4] << 24) | ((uint32_t)h[5] << 16) |
                ((uint32_t)h[6] << 8)  |  (uint32_t)h[7]);
-        if (!fsize || p + 10u + fsize > tag_len) return 0;
+        if (!fsize || fsize > tag_len - p - 10u) return 0;   /* p + fsize can wrap */
 
         if (h[0] == 'U' && h[1] == 'S' && h[2] == 'L' && h[3] == 'T')
             return lrc_uslt_decode(p + 10u, fsize);
@@ -410,14 +410,18 @@ static void lrc_load(void)
     for (uint32_t k = 0; k < n; k++)
         if (path[k] == '/' || path[k] == 0x5Cu) base = k + 1u;
 
-    char nm[64];
-    uint32_t m = 0;
-    while (base + m < n && m < sizeof(nm) - 5u) { nm[m] = path[base + m]; m++; }
-    while (m && nm[m - 1u] != '.') m--;
-    if (!m) return;                              /* no extension, no sidecar */
+    /* Find the extension in the WHOLE name, then copy. Copying into a short
+     * buffer first cut a long name before its extension, and the last dot left
+     * in it was the one after the track number: "01.lrc" was asked for. A name
+     * that filled track_file may itself be cut, so it gets no sidecar. */
+    char nm[sizeof(track_file) + 4u];
+    uint32_t m = (n + 1u < sizeof(track_file)) ? n : base;
+    while (m > base && path[m - 1u] != '.') m--;
+    m -= base;                                   /* 0: no extension, no sidecar */
+    for (uint32_t k = 0; k < m; k++) nm[k] = path[base + k];
     nm[m] = 'l'; nm[m + 1u] = 'r'; nm[m + 2u] = 'c'; nm[m + 3u] = 0;
 
-    if (pl_open_try(LRC_SLOT_ID, nm, MP3_SLOT_ID)) {
+    if (m && pl_open_try(LRC_SLOT_ID, nm, MP3_SLOT_ID)) {
         uint32_t len = lrc_read_raw();
         if (len) { lrc_parse(len); if (lrc_n) return; }
     }

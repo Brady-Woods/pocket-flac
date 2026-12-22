@@ -67,6 +67,8 @@ typedef struct {
     uint64_t      bitacc;         /* bit reservoir, refilled 4 bytes at a time */
     uint32_t      bitcnt;
     int           eof;
+    uint8_t       under;          /* a read wanted bits that were not there;
+                                   * eof alone can be mere read-ahead */
 
     /* ---- tag destinations, set by the caller BEFORE flac_open ----
      * Left null to skip tag parsing entirely. tag_cap sizes title/artist/album;
